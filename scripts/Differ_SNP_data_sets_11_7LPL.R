@@ -1,374 +1,839 @@
+# ==============================================================================
+# SGGS: Systematic GWAS-Assisted Genomic Selection Framework
+#
+# Description:
+#   Unified cross-validation pipeline evaluating eight GWAS-assisted genomic
+#   selection (GS) strategies across P-value thresholds using both linear mixed
+#   models (gBLUP, sBLUP, cBLUP via GAPIT) and machine-learning learners
+#   (Random Forest and XGBoost).
+#
+# Key Methodological Features:
+#   1. Predictive accuracy is evaluated strictly as the signed Pearson
+#      correlation coefficient (r) between predicted and observed phenotypes
+#      in the held-out test fold, preserving negative correlation signs.
+#   2. Multi-algorithm GWAS discovery (GLM, MLM, CMLM, MLMM, FarmCPU, BLINK,
+#      SUPER) for SNP ranking and fixed-effect prior construction is executed
+#      exclusively on the training set within each cross-validation fold.
+#   3. Fold-level GWAS outputs and P-value-stratified / size-matched random SNP
+#      subsets are cached once per fold to ensure identical partitions across
+#      all evaluated prediction models.
+# ==============================================================================
 
-########################################################################################################################################################################
-# 日期：2024/11/02
-# 内容：最新修改的在训练群体进行GWAS分析的8个策略且是P.level构建SNP矩阵
-# LPL: 修改
-#******************************************************************************#
-########################################################################################################################################################################
-source("./gapit_functionsw.txt")
+options(repos = c(CRAN = "https://cran.r-project.org"))
+source("./gapit_functions.txt")
 
-library(openxlsx)
-library(tidyverse)
-library(data.table)
-library(ggplot2)
-library(caret)
-library(dplyr)
-library(caret)
-library(Matrix)
+suppressPackageStartupMessages({
+  library(openxlsx)
+  library(data.table)
+  library(dplyr)
+  library(ggplot2)
+  library(caret)
+  library(Matrix)
+})
 
-GD = read.table(file = "Wheat_geno.txt", header = TRUE)
-myY = read.table(file = "Wheat_pheno.txt", header = TRUE)[ ,c(1,2)]   #每次只输入一个性状
-GM = read.table(file = "SNPinfor.txt", header = TRUE)
+# ------------------------------------------------------------------------------
+# 1. Load Input Genotype, Phenotype, and Marker Map Data
+# ------------------------------------------------------------------------------
+GD  <- fread(file = "geno.file.txt", header = TRUE)
+myY <- read.table(file = "pheno.file.txt", header = TRUE)[, c(1, 2)] # Col 1: Taxa, Col 2: Trait
+GM  <- read.table(file = "SNPinfor.txt", header = TRUE)
 
-# 最佳模型的确定
+colnames(GD)[1]  <- "Taxa"
+colnames(myY)[1] <- "Taxa"
 
-myGAPIT = GAPIT(
-  Y=myY[ ,c(1,2)], # 第一列是 ID
-  GD = GD,
-  GM = GM,
-  PCA.total = 3,
-  model = c("GLM", "MLM", "CMLM", "MLMM", "FarmCPU", "BLINK", "SUPER"),#
-  Multiple_analysis = F)
-
-
-files <- list.files(pattern = "^GAPIT\\.Association\\.Filter_GWAS_results\\.csv$")# 查找以 GAPIT.Association.Filter_GWAS_results.csv 开头的文件，在确定有显著位点情况下才能进行
-
-if (length(files) > 0) {    #检查是否找到文件
-  file_to_read <- files[1]  #如果有多个匹配文件，选择第1个
-  p.sig_sum <- read.csv(file_to_read)
-}
-
-summary_counts <- p.sig_sum %>%  #统计第7列的类别数量
-  group_by(across(7)) %>%
-  summarise(count = n())
-
-most_common_category <- summary_counts %>% slice(1) %>% pull(1)  #找到数量最多的类别
-
-best_model <- sub("\\..*$", "", most_common_category[[1]])       #从第一列中提取.号之前的字符
-
-dir.create("differ-stra")  #建立新的文件夹，设置不同策略的工作路径，查看路径，执行不同策略
-setwd("differ-stra")
-getwd()
-
-############################################################
-###############编写基于GWAS辅助的GS预测函数#################
-############################################################
-GWAS_assisted_GS <- function(GD, GM, myY, models, p.levels, n_repeats, n_folds) {
-  results <- data.frame(models = character(),repeats = integer(), folds = integer(), PandSNPnumber = numeric(), strategy = character(), r = numeric())  #创建一个数据框来存储结果
-  set.seed(123)  # 保证结果可重复
-  folds_indices <- createMultiFolds(myY[, 2], k = n_folds, times = n_repeats)
-  names(folds_indices) <- gsub("Fold0+([1-9])", "Fold\\1", names(folds_indices)) #正则表达式操作来格式化结果名称。例如，始终移除Fold后面多余的零。
-  
- for (m in 1:length(models)) {  #外部循环：重复次数
-   #m=2
-    model <- models[m] 
-  for (repeats in 1:n_repeats) {
-    #repeats=1
-    for (fold in 1:n_folds) {
-      #fold=1
-      Fold.Rep <- as.name(paste0("Fold", fold, ".Rep", repeats))  #获取当前折的索引作为测试集
-      train_indices <- folds_indices[[Fold.Rep]]
-      test_indices <- setdiff(1:nrow(myY),  train_indices)        #除去测试集的索引，剩余的样本作为训练集
-      source("./gapit_functions王佳博.txt") 
-      myGAPIT = GAPIT(                                            #在训练群体中进行GWAS分析，7个模型均进行，其中有一个是最佳模型
-        Y = myY[train_indices, c(1,2)], # 第一列是 ID
-        GD = GD,
-        GM = GM,
-        PCA.total = 3,
-        model = c("MLMM", "FarmCPU", "BLINK", "GLM", "MLM", "CMLM", "SUPER"),
-        Multiple_analysis = F)
-      
-      #策略1，随机选取同等数量的SNP，作为整个对照（可以考虑不放在整个策略的循环中）
-      #整个群体进行GWAS分析，根据GAPIT默认阈值下的显著位点的数量确定最佳模型（楸树的为BLINK模型）
-      #为了简化模型运行的时间，每次循环下都进行7个模型，然后从中筛选最佳模型
-      
-      #策略2，以上一步最佳模型作为训练群体的GWAS分析模型，根据P值构建不同P.level的SNP子集
-      #策略3，以上一步最佳模型作为训练群体的GWAS分析模型，将P最小的作为固定效应，随机选取同等数量的SNP子集
-      #策略4，以上一步最佳模型作为训练群体的GWAS分析模型，将P最小的作为固定效应，根据P值构建不同P.level的SNP子集
-      #策略5，在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的位点的并集作为固定效应，随机选取同等数量的SNP子集
-      #策略6，在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的位点的并集作为固定效应，根据P值构建不同P.level的SNP子集
-      #策略7，在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的前5个位点的并集作为固定效应，随机选取同等数量的SNP子集
-      #策略8，在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的前5个位点的并集作为固定效应，根据P值构建不同P.level的SNP子
-      #@*特别说明这里同等数量是指：根据不同P值下的SNP数量，在所有标记中随机选取与P值下相同数量的标记，作为对照*
-      source("./gapit_functions.txt")
-      for (p.level in p.levels) {    #针对不同的 p.level 进行策略选择
-        #p.level=0.01
-        all_files <- list.files()    #从当前文件夹读取最佳模型的结果
-        pattern <- paste0("GAPIT.Association.GWAS_Results.", best_model, ".*")
-        target_files <- grep(pattern, all_files, value = TRUE)
-        
-        for (file in target_files) {  #读取每个符合条件的文件
-          file_path <- file.path(getwd(), file)
-          best_model_GWAS <- read.csv(file_path)
-        }
-       
-##策略1,随机选取同等数量的SNP，作为整个对照（可以考虑不放在整个策略的循环中）
-        p01 = best_model_GWAS[, c(1, 4)]
-        selected_indices01 <- which(p01$P.value < p.level)    #根据不同P值筛选标记的索引
-        num_selected01 <- length(selected_indices01)               #从第2列开始随机抽取，计算 selected_indices 中的元素数量
-        selected_snps01 <- sample(names(GD)[-1], num_selected01)   #提取标记的名称
-        #subset_matrix_GD01 <- GD[ , c("Taxa", selected_snps01)]     #构建新的数据框，包括第1列和随机抽取的列
-        subset_matrix_GD01 <- GD %>% dplyr::select(Taxa, all_of(selected_snps01))
-        subset_matrix_GM01 <- GM[GM[ , 1] %in% colnames(subset_matrix_GD01), ]# 根据筛选的 SNP 构建子集GM矩阵
-
-        stra1 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_GD01, 
-          GM=subset_matrix_GM01,
-          PCA.total=3,
-          model="model", 
-          file.out=F)
-        m1=merge(myY[test_indices,c(1,2)],stra1$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R1=cor(m1[,5],m1[,2])^2
-        r1=sqrt(R1)
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber =  num_selected01, strategy = "str1", r = r1))  #将策略1的结果添加到数据框中
-        
-##策略2，根据GWAS的结果选择不同P水平的SNP子集
-        p02 = best_model_GWAS[, c(1, 4)]
-        selected_indices02 <- which(p02$P.value < p.level)    #根据不同P值筛选标记的索引
-        selected_snps_p02 <- p02[selected_indices02, 1]         #根据索引提取标记的名称
-        #subset_matrix_p_GD02 <- GD[, c("Taxa", selected_snps_p02)]                  #提取GD矩阵
-        subset_matrix_p_GD02 <- GD %>% dplyr::select(Taxa, all_of(selected_snps_p02))
-        subset_matrix_p_GM02 <- GM[GM[, 1] %in% colnames(subset_matrix_p_GD02), ]   #提取GM矩阵
-       
-        stra2 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_p_GD02, 
-          GM=subset_matrix_p_GM02,
-          PCA.total=3,
-          model="model", 
-          file.out=F)
-        
-        m2=merge(myY[test_indices,c(1,2)],stra2$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R2=cor(m2[,5],m2[,2])^2
-        r2=sqrt(R2)
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber = p.level, strategy = "str2", r = r2)) 
-        
-##策略3,以上一步最佳模型作为训练群体的GWAS分析模型，将P最小的作为固定效应，随机选取同等数量的SNP子集
-        #为策略3和策略4准备，挑选出P值最小的位点，作为固定效应
-        best_sig_snp_1 <- best_model_GWAS[which.min(best_model_GWAS$P.value), ] #筛选最显著的SNP--筛选最小的 P.value 所对应的第一列的SNP位点编号
-        snp_value <- best_sig_snp_1$SNP
-        best_sig_matrix_GD_1 <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(snp_value)))   #根据筛选的 SNP 构建子集GD矩阵作为固定效应
-        
-        p03 = best_model_GWAS[, c(1, 4)]
-        selected_indices03 <- which(p03$P.value < p.level)    #根据不同P值筛选标记的索引
-        num_selected03 <- length(selected_indices03)               #从第2列开始随机抽取，计算 selected_indices 中的元素数量
-        selected_snps03 <- sample(names(GD)[-1], num_selected03)   #提取标记的名称
-        #subset_matrix_GD03 <- GD[, c("Taxa", selected_snps03)]     #构建新的数据框，包括第1列和随机抽取的20列
-        subset_matrix_GD03 <- GD %>% dplyr::select(Taxa, all_of(selected_snps03))
-        subset_matrix_GM03 <- GM[GM[, 1] %in% colnames(subset_matrix_GD03), ]# 根据筛选的 SNP 构建子集GM矩阵
-        
-        stra3 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_GD03, 
-          GM=subset_matrix_GM03,
-          PCA.total=3,
-          CV=best_sig_matrix_GD_1,    #将PCA的结果和显著的SNP位点构成的矩阵作为协变量加入到模型的固定效应中
-          model="model",
-          SNP.test=FALSE,
-          memo="MAS+model",file.out=F)
-        
-        m3=merge(myY[test_indices,c(1,2)],stra3$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R3=cor(m3[,5],m3[,2])^2
-        r3=sqrt(R3)
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber = num_selected03, strategy = "str3", r = r3))
-        
-        
-##策略4，以上一步最佳模型作为训练群体的GWAS分析模型，将P最小的作为固定效应，根据P值构建不同P.level的SNP子集
-        best_sig_snp_1 <- best_model_GWAS[which.min(best_model_GWAS$P.value), ] #筛选最显著的SNP--筛选最小的 P.value 所对应的第一列的SNP位点编号
-        snp_value <- best_sig_snp_1$SNP
-        best_sig_matrix_GD_1 <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(snp_value)))   #根据筛选的 SNP 构建子集GD矩阵作为固定效应
-        
-        p04 = best_model_GWAS[, c(1, 4)]
-        selected_indices04 <- which(p04$P.value < p.level)    #根据不同P值筛选标记的索引
-        selected_snps_p04 <- p04[selected_indices04, 1]         #根据索引提取标记的名称
-        subset_matrix_p_GD04 <- GD %>% dplyr::select(Taxa, all_of(selected_snps_p04))
-        subset_matrix_p_GM04 <- GM[GM[, 1] %in% colnames(subset_matrix_p_GD04), ]   #提取GM矩阵
-        
-        stra4 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_p_GD04, 
-          GM=subset_matrix_p_GM04,
-          PCA.total=3,
-          CV=best_sig_matrix_GD_1,    #将PCA的结果和显著的SNP位点构成的矩阵作为协变量加入到模型的固定效应中
-          model="model",
-          SNP.test=FALSE,
-          memo="MAS+model",file.out=F)
-        
-        m4=merge(myY[test_indices,c(1,2)],stra4$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R4=cor(m4[,5],m4[,2])^2
-        r4=sqrt(R4)
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber = p.level, strategy = "str4", r = r4))
-        
-##策略5,在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的位点的并集作为固定效应，随机选取同等数量的SNP子集
-        #为策略5和策略6准备，选取7个模型下P最小的SNP的并集
-        p05 = best_model_GWAS[, c(1, 4)]
-        selected_indices05 <- which(p05$P.value < p.level)    
-        num_selected05 <- length(selected_indices05)               
-        selected_snps05 <- sample(names(GD)[-1], num_selected05) 
-        subset_matrix_GD05 <- GD %>% dplyr::select(Taxa, all_of(selected_snps05))
-        subset_matrix_GM05 <- GM[GM[, 1] %in% colnames(subset_matrix_GD05), ]
-        
-        all_files <- list.files()                           #获取当前工作目录中的所有文件名
-        pattern <- "^GAPIT.Association.GWAS_Results\\..*"   #创建匹配模式，匹配所有以 GAPIT.Association.GWAS_Results. 开头的文件
-        U_target_files <- grep(pattern, all_files, value = TRUE) #过滤出符合命名规则的文件
-        U_snp_names <- c()                                  #存储所有文件中 P.value 最小的位点名称
-        
-        for (file in U_target_files) {             #该for循环是读取每个符合条件的文件并提取P.value最小的位点名称
-          file_path <- file.path(getwd(), file)
-          U_target_data <- read.csv(file_path)                    #假设文件是CSV格式，可以根据实际情况修改读取函数
-          min_p_value_index <- which.min(U_target_data$P.value)   #找到P.value最小值对应的 SNP 位点名称
-          min_p_value_snp <- U_target_data[min_p_value_index, 1]
-          U_snp_names <- c(U_snp_names, min_p_value_snp)          #将SNP位点名称加入集合
-        }
-        snp_names_unique <- unique(U_snp_names)                  #取所有文件中P.value最小的位点名称的并集
-        U_subset_matrix_GD <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(snp_names_unique)))  #构建新的数据框，包括第1列和并集列
-        stra5 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_GD05, 
-          GM=subset_matrix_GM05,
-          PCA.total=3,
-          CV=U_subset_matrix_GD,    #将PCA的结果和显著的SNP位点构成的矩阵作为协变量加入到模型的固定效应中
-          model="model",
-          SNP.test=FALSE,
-          memo="MAS+model",file.out=F)
-        
-        m5=merge(myY[test_indices,c(1,2)],stra5$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R5=cor(m5[,5],m5[,2])^2
-        r5=sqrt(R5)
-        
-        # 将策略5的结果添加到数据框中
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber =  num_selected05 , strategy = "str5", r = r5))
-        
-##策略6,在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的位点的并集作为固定效应，根据P值构建不同P.level的SNP子集
-        p06 = best_model_GWAS[, c(1, 4)]
-        selected_indices06 <- which(p06$P.value < p.level)    #根据不同P值筛选标记的索引
-        selected_snps_p06 <- p06[selected_indices06, 1]         #根据索引提取标记的名称
-        subset_matrix_p_GD06 <- GD %>% dplyr::select(Taxa, all_of(selected_snps_p06)) #提取GD矩阵
-        subset_matrix_p_GM06 <- GM[GM[, 1] %in% colnames(subset_matrix_p_GD06), ]   #提取GM矩阵
-        
-        all_files <- list.files()                           #获取当前工作目录中的所有文件名
-        pattern <- "^GAPIT.Association.GWAS_Results\\..*"   #创建匹配模式，匹配所有以 GAPIT.Association.GWAS_Results. 开头的文件
-        U_target_files <- grep(pattern, all_files, value = TRUE) #过滤出符合命名规则的文件
-        U_snp_names <- c()                                  #存储所有文件中 P.value 最小的位点名称
-        
-        for (file in U_target_files) {             #该for循环是读取每个符合条件的文件并提取P.value最小的位点名称
-          file_path <- file.path(getwd(), file)
-          U_target_data <- read.csv(file_path)                    #假设文件是CSV格式，可以根据实际情况修改读取函数
-          min_p_value_index <- which.min(U_target_data$P.value)   #找到P.value最小值对应的 SNP 位点名称
-          min_p_value_snp <- U_target_data[min_p_value_index, 1]
-          U_snp_names <- c(U_snp_names, min_p_value_snp)          #将SNP位点名称加入集合
-        }
-        snp_names_unique <- unique(U_snp_names)                  #取所有文件中P.value最小的位点名称的并集
-        U_subset_matrix_GD <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(snp_names_unique)))  #构建新的数据框，包括第1列和并集列
-        
-       stra6 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_p_GD06, 
-          GM=subset_matrix_p_GM06,
-          PCA.total=3,
-          CV=U_subset_matrix_GD,    #将PCA的结果和显著的SNP位点构成的矩阵作为协变量加入到模型的固定效应中
-          model="model",
-          SNP.test=FALSE,
-          memo="MAS+model",file.out=F)
-        
-        m6=merge(myY[test_indices,c(1,2)],stra6$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R6=cor(m6[,5],m6[,2])^2
-        r6=sqrt(R6)
-        
-        # 将策略6的结果添加到数据框中
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber = p.level, strategy = "str6", r = r6))
-        
-##策略7,在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的前5个位点的并集作为固定效应，随机选取同等数量的SNP子集
-        p07 = best_model_GWAS[, c(1, 4)]
-        selected_indices07 <- which(p07$P.value < p.level)    
-        num_selected07 <- length(selected_indices07)               
-        selected_snps07 <- sample(names(GD)[-1], num_selected07)   
-        subset_matrix_GD07 <- GD %>% dplyr::select(Taxa, all_of(selected_snps07))
-        subset_matrix_GM07 <- GM[GM[, 1] %in% colnames(subset_matrix_GD07), ]
-        
-        selected_snps <- c()                           #存储所有文件中选取的 SNP 位点名称
-        for (file in U_target_files) {                 #该for循环是读取每个符合条件的文件并选取SNP位点名称
-          file_path <- file.path(getwd(), file)
-          data <- read.csv(file_path)                  #假设文件是CSV格式，可以根据实际情况修改读取函数
-          sorted_data <- data[order(data$P.value), ]   #根据 P.value 从小到大排序
-          top_5_snps <- head(sorted_data$SNP, 5)       #选取前5个 SNP 位点名称
-          selected_snps <- c(selected_snps, top_5_snps)#将选取的 SNP 位点名称加入集合
-        }
-        
-        snp_names_unique_5 <- unique(selected_snps)    #取所有文件中选取的 SNP 位点名称的并集
-        U_5_subset_matrix_GD <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(snp_names_unique_5)))  #构建新的数据框，包括第1列和并集列
-        
-        stra7 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_GD07, 
-          GM=subset_matrix_GM07,
-          PCA.total=3,
-          CV=U_5_subset_matrix_GD,    #将PCA的结果和显著的SNP位点构成的矩阵作为协变量加入到模型的固定效应中
-          model="model",
-          SNP.test=FALSE,
-          memo="MAS+model",file.out=F)
-        
-        m7=merge(myY[test_indices,c(1,2)],stra7$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R7=cor(m7[,5],m7[,2])^2
-        r7=sqrt(R7)
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber = num_selected07, strategy = "str7", r = r7))
-        
-##策略8,在训练群体中进行7个模型的GWAS分析，将每个模型下P值最小的前5个位点的并集作为固定效应，根据P值构建不同P.level的SNP子
-        p08 = best_model_GWAS[, c(1, 4)]
-        selected_indices08 <- which(p08$P.value < p.level)    #根据不同P值筛选标记的索引
-        selected_snps_p08 <- p08[selected_indices08, 1]         #根据索引提取标记的名称
-        subset_matrix_p_GD08 <- GD %>% dplyr::select(Taxa, all_of(selected_snps_p08))
-        subset_matrix_p_GM08 <- GM[GM[, 1] %in% colnames(subset_matrix_p_GD08), ]   #提取GM矩阵
-        
-        
-        stra8 <- GAPIT(
-          Y=myY[train_indices,c(1,2)],
-          GD=subset_matrix_p_GD08, 
-          GM=subset_matrix_p_GM08,
-          PCA.total=3,
-          CV=U_5_subset_matrix_GD,    #将PCA的结果和显著的SNP位点构成的矩阵作为协变量加入到模型的固定效应中
-          model="model",
-          SNP.test=FALSE,
-          memo="MAS+model",file.out=F)
-        
-        m8=merge(myY[test_indices,c(1,2)],stra8$Pred[,c(1,3,5,8)],by.x="Taxa",by.y="Taxa")
-        R8=cor(m8[,5],m8[,2])^2
-        r8=sqrt(R8)
-        results <- rbind(results, data.frame(models = model, repeats = repeats, folds = fold, PandSNPnumber = p.level, strategy = "str8", r = r8))
-       
-       }
-     }
-   }
-  
+# ------------------------------------------------------------------------------
+# 2. Identify Representative Optimal GWAS Algorithm for Single-Model Priors
+# ------------------------------------------------------------------------------
+extract_optimal_gwas_model <- function(filter_file) {
+  if (!file.exists(filter_file)) {
+    stop("Filtered GWAS summary file not found: ", filter_file)
   }
-  return(results)
+  p_sig_sum <- fread(filter_file)
+  if (nrow(p_sig_sum) == 0) {
+    stop("No significant loci found in ", filter_file)
+  }
+  summary_counts <- p_sig_sum %>%
+    group_by(across(7)) %>%
+    summarise(count = n(), .groups = "drop") %>%
+    arrange(desc(count))
+
+  top_category <- summary_counts %>% slice(1) %>% pull(1)
+  sub("\\..*$", "", as.character(top_category[[1]]))
 }
 
-#执行函数
-result <- GWAS_assisted_GS(GD, GM, myY,
-                           models =c("gBLUP"), #, "sBLUP", "cBLUP"
-                           p.levels <- c(0.01, 0.03, 0.05, 0.07, 0.1, 0.2, 0.3, 0.4, 0.5),
-                           n_repeats = 5, 
-                           n_folds =10)
- write.csv(result, "trait1_stra8_fold10-20250327.csv")
+gwas_algorithms <- c("GLM", "MLM", "CMLM", "MLMM", "FarmCPU", "BLINK", "SUPER")
 
+myGAPIT <- GAPIT(
+  Y                 = myY[, c(1, 2)],
+  GD                = GD,
+  GM                = GM,
+  PCA.total         = 3,
+  model             = gwas_algorithms,
+  Multiple_analysis = TRUE,
+  file.output       = TRUE
+)
 
+filter_files <- list.files(pattern = "^GAPIT\\.Association\\.Filter_GWAS_results\\.csv$")
+if (length(filter_files) == 0) {
+  stop("GAPIT.Association.Filter_GWAS_results.csv not found. Ensure significant GWAS loci exist.")
+}
+best_model <- extract_optimal_gwas_model(filter_files[1])
+message("Selected representative GWAS model: ", best_model)
 
+# Create isolated working directory for cross-validation outputs
+dir.create("differ-stra", showWarnings = FALSE)
+setwd("differ-stra")
 
+# ------------------------------------------------------------------------------
+# 3. Helper Functions for Genomic Prediction and Accuracy Evaluation
+# ------------------------------------------------------------------------------
 
+#' Compute signed Pearson correlation (r) for GAPIT predictions on test set
+compute_gapit_cor <- function(pred, test_dat) {
+  if (is.null(pred) || nrow(pred) == 0) return(NA_real_)
+  merged <- merge(test_dat, pred[, c(1, 3, 5, 8)], by = "Taxa")
+  if (nrow(merged) < 2) return(NA_real_)
+  cor(merged[, 5], merged[, 2], method = "pearson", use = "complete.obs")
+}
 
+#' Fit a single GS model (GAPIT BLUP or Machine Learning) and evaluate on test fold
+run_gs_model <- function(model, train_dat, test_dat, gd_bg, gm_bg, cv_fixed = NULL) {
+  # Branch A: Linear mixed models implemented in GAPIT
+  if (model %in% c("gBLUP", "sBLUP", "cBLUP", "GBLUP")) {
+    if (is.null(cv_fixed)) {
+      fit <- GAPIT(
+        Y           = train_dat,
+        GD          = gd_bg,
+        GM          = gm_bg,
+        PCA.total   = 3,
+        model       = model,
+        file.output = FALSE
+      )
+    } else {
+      fit <- GAPIT(
+        Y           = train_dat,
+        GD          = gd_bg,
+        GM          = gm_bg,
+        PCA.total   = 3,
+        CV          = cv_fixed,
+        model       = model,
+        SNP.test    = FALSE,
+        memo        = "MAS+model",
+        file.output = FALSE
+      )
+    }
+    return(compute_gapit_cor(fit$Pred, test_dat))
+  }
 
+  # Branch B: Machine-learning models (Random Forest and XGBoost)
+  # Combine fixed-effect prior SNPs (if present) with background SNPs without duplication
+  if (is.null(cv_fixed)) {
+    feat_df <- as.data.frame(gd_bg)
+  } else {
+    extra_cols <- setdiff(colnames(gd_bg)[-1], colnames(cv_fixed)[-1])
+    feat_df <- cbind(
+      as.data.frame(cv_fixed),
+      as.data.frame(gd_bg)[, extra_cols, drop = FALSE]
+    )
+  }
 
+  train_idx <- match(train_dat[, 1], feat_df[, 1])
+  test_idx  <- match(test_dat[, 1], feat_df[, 1])
 
+  x_train <- data.matrix(feat_df[train_idx, -1, drop = FALSE])
+  y_train <- as.numeric(train_dat[, 2])
+  x_test  <- data.matrix(feat_df[test_idx, -1, drop = FALSE])
+  y_test  <- as.numeric(test_dat[, 2])
 
+  # Standardize feature names to avoid formula parsing issues with special characters
+  colnames(x_train) <- colnames(x_test) <- paste0("SNP_", seq_len(ncol(x_train)))
 
+  keep_tr <- !is.na(y_train)
+  keep_te <- !is.na(y_test)
+  x_train <- x_train[keep_tr, , drop = FALSE]
+  y_train <- y_train[keep_tr]
+  x_test  <- x_test[keep_te, , drop = FALSE]
+  y_test  <- y_test[keep_te]
 
+  if (nrow(x_train) < 5 || nrow(x_test) < 2) return(NA_real_)
 
+  if (toupper(model) == "RF") {
+    if (requireNamespace("ranger", quietly = TRUE)) {
+      rf_fit <- ranger::ranger(x = x_train, y = y_train, num.trees = 500, seed = 123)
+      y_pred <- as.numeric(predict(rf_fit, data = x_test)$predictions)
+    } else if (requireNamespace("randomForest", quietly = TRUE)) {
+      rf_fit <- randomForest::randomForest(x = x_train, y = y_train, ntree = 500)
+      y_pred <- as.numeric(predict(rf_fit, newdata = x_test))
+    } else {
+      stop("Package 'ranger' or 'randomForest' is required for RF.")
+    }
+    return(cor(y_pred, y_test, method = "pearson", use = "complete.obs"))
+  }
 
+  if (toupper(model) == "XGBOOST") {
+    if (!requireNamespace("xgboost", quietly = TRUE)) {
+      stop("Package 'xgboost' is required for XGBoost.")
+    }
+    dtrain <- xgboost::xgb.DMatrix(data = x_train, label = y_train)
+    dtest  <- xgboost::xgb.DMatrix(data = x_test)
+    xgb_fit <- xgboost::xgb.train(
+      params = list(
+        objective        = "reg:squarederror",
+        eval_metric      = "rmse",
+        eta              = 0.05,
+        max_depth        = 6,
+        subsample        = 0.8,
+        colsample_bytree = 0.8
+      ),
+      data    = dtrain,
+      nrounds = 200,
+      verbose = 0
+    )
+    y_pred <- as.numeric(predict(xgb_fit, dtest))
+    return(cor(y_pred, y_test, method = "pearson", use = "complete.obs"))
+  }
 
+  stop("Unsupported prediction model: ", model)
+}
 
+# ------------------------------------------------------------------------------
+# 4. Main Cross-Validation Function for Eight GWAS-Assisted GS Strategies
+#
+# Strategy Definitions:
+#   str1: Size-matched random SNP background (no GWAS fixed-effect priors)
+#   str2: P-value-stratified SNP background (optimal GWAS model, no fixed effects)
+#   str3: Top locus (optimal GWAS model) as fixed effect + size-matched random background
+#   str4: Top locus (optimal GWAS model) as fixed effect + P-value-stratified background
+#   str5: Multi-model top-locus union (7 GWAS models) as fixed effects + random background
+#   str6: Multi-model top-locus union (7 GWAS models) as fixed effects + P-value-stratified background
+#   str7: Multi-model top-5 union (7 GWAS models) as fixed effects + random background
+#   str8: Multi-model top-5 union (7 GWAS models) as fixed effects + P-value-stratified background
+# ------------------------------------------------------------------------------
+GWAS_assisted_GS <- function(GD,
+                             GM,
+                             myY,
+                             models,
+                             p.levels,
+                             n_repeats      = 5,
+                             n_folds        = 10,
+                             best_model     = NULL,
+                             select_in_fold = FALSE,
+                             seed           = 123) {
+  max_rows <- length(models) * n_repeats * n_folds * length(p.levels) * 8L
+  results  <- vector("list", max_rows)
+  k        <- 0L
 
+  store_result <- function(model, repeats, folds, pand_snp_number, strategy, r) {
+    k <<- k + 1L
+    results[[k]] <<- data.frame(
+      models        = model,
+      repeats       = repeats,
+      folds         = folds,
+      PandSNPnumber = pand_snp_number,
+      strategy      = strategy,
+      r             = r,
+      stringsAsFactors = FALSE
+    )
+  }
 
+  set.seed(seed)
+  folds_indices <- createMultiFolds(myY[, 2], k = n_folds, times = n_repeats)
+  names(folds_indices) <- gsub("Fold0+([1-9])", "Fold\\1", names(folds_indices))
 
+  # Stage 1: Run training-set-only multi-model GWAS once per fold and cache SNP sets
+  fold_cache <- vector("list", n_repeats * n_folds)
+  cache_i    <- 0L
 
+  for (repeats in seq_len(n_repeats)) {
+    for (fold in seq_len(n_folds)) {
+      cache_i       <- cache_i + 1L
+      fold_name     <- paste0("Fold", fold, ".Rep", repeats)
+      train_indices <- folds_indices[[fold_name]]
+      test_indices  <- setdiff(seq_len(nrow(myY)), train_indices)
+
+      # Clean previous fold GWAS outputs to prevent cross-fold file contamination
+      stale_files <- list.files(pattern = "^GAPIT\\.Association\\..*")
+      if (length(stale_files) > 0) file.remove(stale_files)
+
+      GAPIT(
+        Y                 = myY[train_indices, c(1, 2)],
+        GD                = GD,
+        GM                = GM,
+        PCA.total         = 3,
+        model             = c("MLMM", "FarmCPU", "BLINK", "GLM", "MLM", "CMLM", "SUPER"),
+        Multiple_analysis = TRUE,
+        Phenotype.View    = FALSE,
+        Geno.View.output  = FALSE,
+        PCA.View.output   = FALSE
+      )
+
+      # Optional: determine optimal GWAS model strictly within the current training fold
+      fold_best_model <- best_model
+      if (select_in_fold || is.null(fold_best_model)) {
+        fold_filter <- list.files(pattern = "^GAPIT\\.Association\\.Filter_GWAS_results\\.csv$")
+        if (length(fold_filter) > 0) {
+          fold_best_model <- extract_optimal_gwas_model(fold_filter[1])
+        } else if (is.null(fold_best_model)) {
+          stop("No pre-specified best_model and no fold-level Filter_GWAS_results found.")
+        }
+      }
+
+      all_files    <- list.files()
+      best_pattern <- paste0("^GAPIT\\.Association\\.GWAS_Results\\.", fold_best_model, "\\..*")
+      target_files <- grep(best_pattern, all_files, value = TRUE)
+      if (length(target_files) == 0) {
+        stop("GWAS output file not found for optimal model: ", fold_best_model)
+      }
+
+      best_model_GWAS <- as.data.frame(fread(file.path(getwd(), target_files[1]), header = TRUE))
+      p_sub           <- best_model_GWAS[, c("SNP", "P.value")]
+
+      # Fixed-effect prior for Strategies 3 & 4: lead locus from optimal GWAS model
+      lead_snp             <- p_sub[which.min(p_sub$P.value), "SNP"]
+      best_sig_matrix_GD_1 <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(lead_snp)))
+
+      # Fixed-effect priors across all 7 GWAS algorithms (Strategies 5-8)
+      u_target_files <- grep("^GAPIT\\.Association\\.GWAS_Results\\..*", all_files, value = TRUE)
+      u_top1_snps    <- character()
+      u_top5_snps    <- character()
+
+      for (file in u_target_files) {
+        gwas_dt     <- fread(file.path(getwd(), file), header = TRUE)
+        u_top1_snps <- c(u_top1_snps, as.character(gwas_dt$SNP[which.min(gwas_dt$P.value)]))
+        ordered_dt  <- gwas_dt[order(gwas_dt$P.value), ]
+        u_top5_snps <- c(u_top5_snps, as.character(head(ordered_dt$SNP, 5)))
+      }
+
+      U_subset_matrix_GD   <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(unique(u_top1_snps))))
+      U_5_subset_matrix_GD <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(unique(u_top5_snps))))
+
+      # Construct P-value-stratified SNP sets and size-matched random controls per threshold
+      per_p <- vector("list", length(p.levels))
+      for (pl in seq_along(p.levels)) {
+        thresh <- p.levels[pl]
+        selected_indices <- if (thresh >= 1) seq_len(nrow(p_sub)) else which(p_sub$P.value < thresh)
+        num_selected     <- length(selected_indices)
+
+        per_p[[pl]] <- list(
+          num_selected    = num_selected,
+          selected_snps_p = as.character(p_sub$SNP[selected_indices]),
+          random_snps     = sample(names(GD)[-1], num_selected)
+        )
+      }
+
+      fold_cache[[cache_i]] <- list(
+        repeats              = repeats,
+        fold                 = fold,
+        train_dat            = myY[train_indices, c(1, 2)],
+        test_dat             = myY[test_indices, c(1, 2)],
+        best_sig_matrix_GD_1 = best_sig_matrix_GD_1,
+        U_subset_matrix_GD   = U_subset_matrix_GD,
+        U_5_subset_matrix_GD = U_5_subset_matrix_GD,
+        per_p                = per_p
+      )
+    }
+  }
+
+  # Stage 2: Fit and evaluate all prediction models across cached folds and strategies
+  for (model in models) {
+    for (fc in fold_cache) {
+      for (pl in seq_along(p.levels)) {
+        pp <- fc$per_p[[pl]]
+
+        if (pp$num_selected == 0) {
+          warning("No SNPs passed P-value threshold ", p.levels[pl], "; skipping.")
+          next
+        }
+
+        p.level <- p.levels[pl]
+
+        # Informed P-value-stratified background matrix (Strategies 2, 4, 6, 8)
+        subset_matrix_p_GD <- GD %>% dplyr::select(Taxa, all_of(pp$selected_snps_p))
+        subset_matrix_p_GM <- GM[GM[, 1] %in% colnames(subset_matrix_p_GD), ]
+
+        # Size-matched random background matrix (Strategies 1, 3, 5, 7)
+        subset_matrix_r_GD <- GD %>% dplyr::select(Taxa, all_of(pp$random_snps))
+        subset_matrix_r_GM <- GM[GM[, 1] %in% colnames(subset_matrix_r_GD), ]
+
+        # Strategy 1: Size-matched random SNP subset (baseline control)
+        r1 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = NULL)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str1", r1)
+
+        # Strategy 2: P-value-stratified SNP background without fixed effects
+        r2 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = NULL)
+        store_result(model, fc$repeats, fc$fold, p.level, "str2", r2)
+
+        # Strategy 3: Optimal-model lead SNP (fixed) + size-matched random background
+        r3 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = fc$best_sig_matrix_GD_1)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str3", r3)
+
+        # Strategy 4: Optimal-model lead SNP (fixed) + P-value-stratified background
+        r4 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = fc$best_sig_matrix_GD_1)
+        store_result(model, fc$repeats, fc$fold, p.level, "str4", r4)
+
+        # Strategy 5: 7-model lead-SNP union (fixed) + size-matched random background
+        r5 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = fc$U_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str5", r5)
+
+        # Strategy 6: 7-model lead-SNP union (fixed) + P-value-stratified background
+        r6 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = fc$U_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, p.level, "str6", r6)
+
+        # Strategy 7: 7-model top-5 SNP union (fixed) + size-matched random background
+        r7 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = fc$U_5_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str7", r7)
+
+        # Strategy 8: 7-model top-5 SNP union (fixed) + P-value-stratified background
+        r8 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = fc$U_5_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, p.level, "str8", r8)
+      }
+    }
+  }
+
+  if (k == 0) return(data.frame())
+  do.call(rbind, results[seq_len(k)])
+}
+
+# ------------------------------------------------------------------------------
+# 5. Execute Five-Times-Repeated 10-Fold Cross-Validation Benchmark
+# ------------------------------------------------------------------------------
+result <- GWAS_assisted_GS(
+  GD             = GD,
+  GM             = GM,
+  myY            = myY,
+  models         = c("gBLUP", "sBLUP", "cBLUP", "RF", "XGBoost"),
+  p.levels       = c(0.01, 0.03, 0.05, 0.07, 0.1, 0.2, 0.3, 0.4, 0.5),
+  n_repeats      = 5,
+  n_folds        = 10,
+  best_model     = best_model,
+  select_in_fold = FALSE
+)
+
+write.csv(result, "SGGS_8strategies_CV_results.csv", row.names = FALSE)# ==============================================================================
+# SGGS: Systematic GWAS-Assisted Genomic Selection Framework
+#
+# Description:
+#   Unified cross-validation pipeline evaluating eight GWAS-assisted genomic
+#   selection (GS) strategies across P-value thresholds using both linear mixed
+#   models (gBLUP, sBLUP, cBLUP via GAPIT) and machine-learning learners
+#   (Random Forest and XGBoost).
+#
+# Key Methodological Features:
+#   1. Predictive accuracy is evaluated strictly as the signed Pearson
+#      correlation coefficient (r) between predicted and observed phenotypes
+#      in the held-out test fold, preserving negative correlation signs.
+#   2. Multi-algorithm GWAS discovery (GLM, MLM, CMLM, MLMM, FarmCPU, BLINK,
+#      SUPER) for SNP ranking and fixed-effect prior construction is executed
+#      exclusively on the training set within each cross-validation fold.
+#   3. Fold-level GWAS outputs and P-value-stratified / size-matched random SNP
+#      subsets are cached once per fold to ensure identical partitions across
+#      all evaluated prediction models.
+# ==============================================================================
+
+options(repos = c(CRAN = "https://cran.r-project.org"))
+source("./gapit_functions.txt")
+
+suppressPackageStartupMessages({
+  library(openxlsx)
+  library(data.table)
+  library(dplyr)
+  library(ggplot2)
+  library(caret)
+  library(Matrix)
+})
+
+# ------------------------------------------------------------------------------
+# 1. Load Input Genotype, Phenotype, and Marker Map Data
+# ------------------------------------------------------------------------------
+GD  <- fread(file = "geno.file.txt", header = TRUE)
+myY <- read.table(file = "pheno.file.txt", header = TRUE)[, c(1, 2)] # Col 1: Taxa, Col 2: Trait
+GM  <- read.table(file = "SNPinfor.txt", header = TRUE)
+
+colnames(GD)[1]  <- "Taxa"
+colnames(myY)[1] <- "Taxa"
+
+# ------------------------------------------------------------------------------
+# 2. Identify Representative Optimal GWAS Algorithm for Single-Model Priors
+# ------------------------------------------------------------------------------
+extract_optimal_gwas_model <- function(filter_file) {
+  if (!file.exists(filter_file)) {
+    stop("Filtered GWAS summary file not found: ", filter_file)
+  }
+  p_sig_sum <- fread(filter_file)
+  if (nrow(p_sig_sum) == 0) {
+    stop("No significant loci found in ", filter_file)
+  }
+  summary_counts <- p_sig_sum %>%
+    group_by(across(7)) %>%
+    summarise(count = n(), .groups = "drop") %>%
+    arrange(desc(count))
+
+  top_category <- summary_counts %>% slice(1) %>% pull(1)
+  sub("\\..*$", "", as.character(top_category[[1]]))
+}
+
+gwas_algorithms <- c("GLM", "MLM", "CMLM", "MLMM", "FarmCPU", "BLINK", "SUPER")
+
+myGAPIT <- GAPIT(
+  Y                 = myY[, c(1, 2)],
+  GD                = GD,
+  GM                = GM,
+  PCA.total         = 3,
+  model             = gwas_algorithms,
+  Multiple_analysis = TRUE,
+  file.output       = TRUE
+)
+
+filter_files <- list.files(pattern = "^GAPIT\\.Association\\.Filter_GWAS_results\\.csv$")
+if (length(filter_files) == 0) {
+  stop("GAPIT.Association.Filter_GWAS_results.csv not found. Ensure significant GWAS loci exist.")
+}
+best_model <- extract_optimal_gwas_model(filter_files[1])
+message("Selected representative GWAS model: ", best_model)
+
+# Create isolated working directory for cross-validation outputs
+dir.create("differ-stra", showWarnings = FALSE)
+setwd("differ-stra")
+
+# ------------------------------------------------------------------------------
+# 3. Helper Functions for Genomic Prediction and Accuracy Evaluation
+# ------------------------------------------------------------------------------
+
+#' Compute signed Pearson correlation (r) for GAPIT predictions on test set
+compute_gapit_cor <- function(pred, test_dat) {
+  if (is.null(pred) || nrow(pred) == 0) return(NA_real_)
+  merged <- merge(test_dat, pred[, c(1, 3, 5, 8)], by = "Taxa")
+  if (nrow(merged) < 2) return(NA_real_)
+  cor(merged[, 5], merged[, 2], method = "pearson", use = "complete.obs")
+}
+
+#' Fit a single GS model (GAPIT BLUP or Machine Learning) and evaluate on test fold
+run_gs_model <- function(model, train_dat, test_dat, gd_bg, gm_bg, cv_fixed = NULL) {
+  # Branch A: Linear mixed models implemented in GAPIT
+  if (model %in% c("gBLUP", "sBLUP", "cBLUP", "GBLUP")) {
+    if (is.null(cv_fixed)) {
+      fit <- GAPIT(
+        Y           = train_dat,
+        GD          = gd_bg,
+        GM          = gm_bg,
+        PCA.total   = 3,
+        model       = model,
+        file.output = FALSE
+      )
+    } else {
+      fit <- GAPIT(
+        Y           = train_dat,
+        GD          = gd_bg,
+        GM          = gm_bg,
+        PCA.total   = 3,
+        CV          = cv_fixed,
+        model       = model,
+        SNP.test    = FALSE,
+        memo        = "MAS+model",
+        file.output = FALSE
+      )
+    }
+    return(compute_gapit_cor(fit$Pred, test_dat))
+  }
+
+  # Branch B: Machine-learning models (Random Forest and XGBoost)
+  # Combine fixed-effect prior SNPs (if present) with background SNPs without duplication
+  if (is.null(cv_fixed)) {
+    feat_df <- as.data.frame(gd_bg)
+  } else {
+    extra_cols <- setdiff(colnames(gd_bg)[-1], colnames(cv_fixed)[-1])
+    feat_df <- cbind(
+      as.data.frame(cv_fixed),
+      as.data.frame(gd_bg)[, extra_cols, drop = FALSE]
+    )
+  }
+
+  train_idx <- match(train_dat[, 1], feat_df[, 1])
+  test_idx  <- match(test_dat[, 1], feat_df[, 1])
+
+  x_train <- data.matrix(feat_df[train_idx, -1, drop = FALSE])
+  y_train <- as.numeric(train_dat[, 2])
+  x_test  <- data.matrix(feat_df[test_idx, -1, drop = FALSE])
+  y_test  <- as.numeric(test_dat[, 2])
+
+  # Standardize feature names to avoid formula parsing issues with special characters
+  colnames(x_train) <- colnames(x_test) <- paste0("SNP_", seq_len(ncol(x_train)))
+
+  keep_tr <- !is.na(y_train)
+  keep_te <- !is.na(y_test)
+  x_train <- x_train[keep_tr, , drop = FALSE]
+  y_train <- y_train[keep_tr]
+  x_test  <- x_test[keep_te, , drop = FALSE]
+  y_test  <- y_test[keep_te]
+
+  if (nrow(x_train) < 5 || nrow(x_test) < 2) return(NA_real_)
+
+  if (toupper(model) == "RF") {
+    if (requireNamespace("ranger", quietly = TRUE)) {
+      rf_fit <- ranger::ranger(x = x_train, y = y_train, num.trees = 500, seed = 123)
+      y_pred <- as.numeric(predict(rf_fit, data = x_test)$predictions)
+    } else if (requireNamespace("randomForest", quietly = TRUE)) {
+      rf_fit <- randomForest::randomForest(x = x_train, y = y_train, ntree = 500)
+      y_pred <- as.numeric(predict(rf_fit, newdata = x_test))
+    } else {
+      stop("Package 'ranger' or 'randomForest' is required for RF.")
+    }
+    return(cor(y_pred, y_test, method = "pearson", use = "complete.obs"))
+  }
+
+  if (toupper(model) == "XGBOOST") {
+    if (!requireNamespace("xgboost", quietly = TRUE)) {
+      stop("Package 'xgboost' is required for XGBoost.")
+    }
+    dtrain <- xgboost::xgb.DMatrix(data = x_train, label = y_train)
+    dtest  <- xgboost::xgb.DMatrix(data = x_test)
+    xgb_fit <- xgboost::xgb.train(
+      params = list(
+        objective        = "reg:squarederror",
+        eval_metric      = "rmse",
+        eta              = 0.05,
+        max_depth        = 6,
+        subsample        = 0.8,
+        colsample_bytree = 0.8
+      ),
+      data    = dtrain,
+      nrounds = 200,
+      verbose = 0
+    )
+    y_pred <- as.numeric(predict(xgb_fit, dtest))
+    return(cor(y_pred, y_test, method = "pearson", use = "complete.obs"))
+  }
+
+  stop("Unsupported prediction model: ", model)
+}
+
+# ------------------------------------------------------------------------------
+# 4. Main Cross-Validation Function for Eight GWAS-Assisted GS Strategies
+#
+# Strategy Definitions:
+#   str1: Size-matched random SNP background (no GWAS fixed-effect priors)
+#   str2: P-value-stratified SNP background (optimal GWAS model, no fixed effects)
+#   str3: Top locus (optimal GWAS model) as fixed effect + size-matched random background
+#   str4: Top locus (optimal GWAS model) as fixed effect + P-value-stratified background
+#   str5: Multi-model top-locus union (7 GWAS models) as fixed effects + random background
+#   str6: Multi-model top-locus union (7 GWAS models) as fixed effects + P-value-stratified background
+#   str7: Multi-model top-5 union (7 GWAS models) as fixed effects + random background
+#   str8: Multi-model top-5 union (7 GWAS models) as fixed effects + P-value-stratified background
+# ------------------------------------------------------------------------------
+GWAS_assisted_GS <- function(GD,
+                             GM,
+                             myY,
+                             models,
+                             p.levels,
+                             n_repeats      = 5,
+                             n_folds        = 10,
+                             best_model     = NULL,
+                             select_in_fold = FALSE,
+                             seed           = 123) {
+  max_rows <- length(models) * n_repeats * n_folds * length(p.levels) * 8L
+  results  <- vector("list", max_rows)
+  k        <- 0L
+
+  store_result <- function(model, repeats, folds, pand_snp_number, strategy, r) {
+    k <<- k + 1L
+    results[[k]] <<- data.frame(
+      models        = model,
+      repeats       = repeats,
+      folds         = folds,
+      PandSNPnumber = pand_snp_number,
+      strategy      = strategy,
+      r             = r,
+      stringsAsFactors = FALSE
+    )
+  }
+
+  set.seed(seed)
+  folds_indices <- createMultiFolds(myY[, 2], k = n_folds, times = n_repeats)
+  names(folds_indices) <- gsub("Fold0+([1-9])", "Fold\\1", names(folds_indices))
+
+  # Stage 1: Run training-set-only multi-model GWAS once per fold and cache SNP sets
+  fold_cache <- vector("list", n_repeats * n_folds)
+  cache_i    <- 0L
+
+  for (repeats in seq_len(n_repeats)) {
+    for (fold in seq_len(n_folds)) {
+      cache_i       <- cache_i + 1L
+      fold_name     <- paste0("Fold", fold, ".Rep", repeats)
+      train_indices <- folds_indices[[fold_name]]
+      test_indices  <- setdiff(seq_len(nrow(myY)), train_indices)
+
+      # Clean previous fold GWAS outputs to prevent cross-fold file contamination
+      stale_files <- list.files(pattern = "^GAPIT\\.Association\\..*")
+      if (length(stale_files) > 0) file.remove(stale_files)
+
+      GAPIT(
+        Y                 = myY[train_indices, c(1, 2)],
+        GD                = GD,
+        GM                = GM,
+        PCA.total         = 3,
+        model             = c("MLMM", "FarmCPU", "BLINK", "GLM", "MLM", "CMLM", "SUPER"),
+        Multiple_analysis = TRUE,
+        Phenotype.View    = FALSE,
+        Geno.View.output  = FALSE,
+        PCA.View.output   = FALSE
+      )
+
+      # Optional: determine optimal GWAS model strictly within the current training fold
+      fold_best_model <- best_model
+      if (select_in_fold || is.null(fold_best_model)) {
+        fold_filter <- list.files(pattern = "^GAPIT\\.Association\\.Filter_GWAS_results\\.csv$")
+        if (length(fold_filter) > 0) {
+          fold_best_model <- extract_optimal_gwas_model(fold_filter[1])
+        } else if (is.null(fold_best_model)) {
+          stop("No pre-specified best_model and no fold-level Filter_GWAS_results found.")
+        }
+      }
+
+      all_files    <- list.files()
+      best_pattern <- paste0("^GAPIT\\.Association\\.GWAS_Results\\.", fold_best_model, "\\..*")
+      target_files <- grep(best_pattern, all_files, value = TRUE)
+      if (length(target_files) == 0) {
+        stop("GWAS output file not found for optimal model: ", fold_best_model)
+      }
+
+      best_model_GWAS <- as.data.frame(fread(file.path(getwd(), target_files[1]), header = TRUE))
+      p_sub           <- best_model_GWAS[, c("SNP", "P.value")]
+
+      # Fixed-effect prior for Strategies 3 & 4: lead locus from optimal GWAS model
+      lead_snp             <- p_sub[which.min(p_sub$P.value), "SNP"]
+      best_sig_matrix_GD_1 <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(lead_snp)))
+
+      # Fixed-effect priors across all 7 GWAS algorithms (Strategies 5-8)
+      u_target_files <- grep("^GAPIT\\.Association\\.GWAS_Results\\..*", all_files, value = TRUE)
+      u_top1_snps    <- character()
+      u_top5_snps    <- character()
+
+      for (file in u_target_files) {
+        gwas_dt     <- fread(file.path(getwd(), file), header = TRUE)
+        u_top1_snps <- c(u_top1_snps, as.character(gwas_dt$SNP[which.min(gwas_dt$P.value)]))
+        ordered_dt  <- gwas_dt[order(gwas_dt$P.value), ]
+        u_top5_snps <- c(u_top5_snps, as.character(head(ordered_dt$SNP, 5)))
+      }
+
+      U_subset_matrix_GD   <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(unique(u_top1_snps))))
+      U_5_subset_matrix_GD <- as.data.frame(GD %>% dplyr::select(Taxa, all_of(unique(u_top5_snps))))
+
+      # Construct P-value-stratified SNP sets and size-matched random controls per threshold
+      per_p <- vector("list", length(p.levels))
+      for (pl in seq_along(p.levels)) {
+        thresh <- p.levels[pl]
+        selected_indices <- if (thresh >= 1) seq_len(nrow(p_sub)) else which(p_sub$P.value < thresh)
+        num_selected     <- length(selected_indices)
+
+        per_p[[pl]] <- list(
+          num_selected    = num_selected,
+          selected_snps_p = as.character(p_sub$SNP[selected_indices]),
+          random_snps     = sample(names(GD)[-1], num_selected)
+        )
+      }
+
+      fold_cache[[cache_i]] <- list(
+        repeats              = repeats,
+        fold                 = fold,
+        train_dat            = myY[train_indices, c(1, 2)],
+        test_dat             = myY[test_indices, c(1, 2)],
+        best_sig_matrix_GD_1 = best_sig_matrix_GD_1,
+        U_subset_matrix_GD   = U_subset_matrix_GD,
+        U_5_subset_matrix_GD = U_5_subset_matrix_GD,
+        per_p                = per_p
+      )
+    }
+  }
+
+  # Stage 2: Fit and evaluate all prediction models across cached folds and strategies
+  for (model in models) {
+    for (fc in fold_cache) {
+      for (pl in seq_along(p.levels)) {
+        pp <- fc$per_p[[pl]]
+
+        if (pp$num_selected == 0) {
+          warning("No SNPs passed P-value threshold ", p.levels[pl], "; skipping.")
+          next
+        }
+
+        p.level <- p.levels[pl]
+
+        # Informed P-value-stratified background matrix (Strategies 2, 4, 6, 8)
+        subset_matrix_p_GD <- GD %>% dplyr::select(Taxa, all_of(pp$selected_snps_p))
+        subset_matrix_p_GM <- GM[GM[, 1] %in% colnames(subset_matrix_p_GD), ]
+
+        # Size-matched random background matrix (Strategies 1, 3, 5, 7)
+        subset_matrix_r_GD <- GD %>% dplyr::select(Taxa, all_of(pp$random_snps))
+        subset_matrix_r_GM <- GM[GM[, 1] %in% colnames(subset_matrix_r_GD), ]
+
+        # Strategy 1: Size-matched random SNP subset (baseline control)
+        r1 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = NULL)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str1", r1)
+
+        # Strategy 2: P-value-stratified SNP background without fixed effects
+        r2 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = NULL)
+        store_result(model, fc$repeats, fc$fold, p.level, "str2", r2)
+
+        # Strategy 3: Optimal-model lead SNP (fixed) + size-matched random background
+        r3 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = fc$best_sig_matrix_GD_1)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str3", r3)
+
+        # Strategy 4: Optimal-model lead SNP (fixed) + P-value-stratified background
+        r4 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = fc$best_sig_matrix_GD_1)
+        store_result(model, fc$repeats, fc$fold, p.level, "str4", r4)
+
+        # Strategy 5: 7-model lead-SNP union (fixed) + size-matched random background
+        r5 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = fc$U_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str5", r5)
+
+        # Strategy 6: 7-model lead-SNP union (fixed) + P-value-stratified background
+        r6 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = fc$U_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, p.level, "str6", r6)
+
+        # Strategy 7: 7-model top-5 SNP union (fixed) + size-matched random background
+        r7 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_r_GD, subset_matrix_r_GM, cv_fixed = fc$U_5_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, pp$num_selected, "str7", r7)
+
+        # Strategy 8: 7-model top-5 SNP union (fixed) + P-value-stratified background
+        r8 <- run_gs_model(model, fc$train_dat, fc$test_dat,
+                           subset_matrix_p_GD, subset_matrix_p_GM, cv_fixed = fc$U_5_subset_matrix_GD)
+        store_result(model, fc$repeats, fc$fold, p.level, "str8", r8)
+      }
+    }
+  }
+
+  if (k == 0) return(data.frame())
+  do.call(rbind, results[seq_len(k)])
+}
+
+# ------------------------------------------------------------------------------
+# 5. Execute Five-Times-Repeated 10-Fold Cross-Validation Benchmark
+# ------------------------------------------------------------------------------
+result <- GWAS_assisted_GS(
+  GD             = GD,
+  GM             = GM,
+  myY            = myY,
+  models         = c("gBLUP", "sBLUP", "cBLUP", "RF", "XGBoost"),
+  p.levels       = c(0.01, 0.03, 0.05, 0.07, 0.1, 0.2, 0.3, 0.4, 0.5),
+  n_repeats      = 5,
+  n_folds        = 10,
+  best_model     = best_model,
+  select_in_fold = FALSE
+)
+
+write.csv(result, "SGGS_8strategies_CV_results.csv", row.names = FALSE)
