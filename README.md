@@ -40,8 +40,10 @@ SGGS/
 │       ├── Wheat_pheno.txt                 # Grain yield across 4 environments
 │       └── Wheat_SNPinfor.txt              # SNP map
 └── scripts/
-    ├── run_SGGS_pipeline.R                 # Main analysis pipeline
-    ├── calc_snp_diversity.R                # SNP diversity statistics (codominant SNP only)
+    ├── 01calc_snp_diversity.R              # SNP diversity statistics (codominant SNP only)
+    ├── 02run_SGGS_pipeline.R               # Main analysis pipeline
+    ├── 03run_3V_GWAS_1178_trait.R          # 3VmrMLM multi-environment GWAS (maize, 1,178 lines)
+    ├── 04run_GS_fixedQTN_1178_trait.R      # Fixed-effect GS: 3V-significant QTNs + PCA + gBLUP
     └── gapit_functionsw.txt                # Modified GAPIT R package functions
 ```
 
@@ -181,7 +183,7 @@ Place your genotype (012 coding), phenotype, and SNP map files in the appropriat
 
 ### 4. Configure the Script
 
-Open `scripts/run_SGGS_pipeline.R` in R or RStudio and modify the data paths:
+Open `scripts/02run_SGGS_pipeline.R` in R or RStudio and modify the data paths:
 
 ```r
 GD  <- read.table("data/wheat/Wheat_geno.txt", header = TRUE)
@@ -192,7 +194,7 @@ GM  <- read.table("data/wheat/Wheat_SNPinfor.txt", header = TRUE)
 ### 5. Run the Analysis
 
 ```bash
-Rscript scripts/run_SGGS_pipeline.R
+Rscript scripts/02run_SGGS_pipeline.R
 ```
 
 Or source line-by-line in RStudio for interactive exploration.
